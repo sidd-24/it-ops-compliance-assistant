@@ -306,7 +306,7 @@ Unit tests should mock Groq, the MCP client, and external web requests. Tests sh
 Select the project virtual environment in VS Code:
 
 ```text
-E:\GitProjects\mcp-tool-agent\.venv\Scripts\python.exe
+mcp-tool-agent\.venv\Scripts\python.exe
 ```
 
 Use `Ctrl+Shift+P`, choose `Python: Select Interpreter`, select the path above, and reload the VS Code window.
