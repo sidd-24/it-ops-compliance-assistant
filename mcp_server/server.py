@@ -1,328 +1,188 @@
-import ast
+"""
+MCP server exposing the IT operations and compliance tools.
+
+The agent starts one server process per role and passes the role in the
+ITOPS_ROLE environment variable. The server registers only that role's
+tools, and every tool checks the role again before touching data, so a
+tool the role may not use is neither visible nor callable.
+"""
 import json
 import logging
-import operator
 import os
-import sqlite3
-from pathlib import Path
-from typing import Any
+import sys
+from datetime import date
+from typing import Any, Callable
 
-import httpx
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
-from tenacity import retry, stop_after_attempt, wait_exponential
+
+from itops import repository
+from itops.db import connect
+from itops.policy import allowed_tools
 
 load_dotenv()
 
-logger = logging.getLogger("mcp-server")
+# stdout carries the MCP protocol, so logs must go to stderr
+logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+logger = logging.getLogger("itops-mcp")
 
-mcp = FastMCP("mcp-tool-agent")
+ROLE = os.getenv("ITOPS_ROLE", "viewer")
+ALLOWED = allowed_tools(ROLE)
 
-ALLOWED_ROOT = Path(
-    os.getenv("MCP_ALLOWED_ROOT", "./data")
-).resolve()
-
-DATABASE_PATH = Path(
-    os.getenv("SQLITE_DATABASE", "./data/example.db")
-).resolve()
+mcp = FastMCP("itops-compliance")
 
 
-def _safe_path(filename: str) -> Path:
-    """Prevent file lookup outside the configured directory."""
-    candidate = (ALLOWED_ROOT / filename).resolve()
-
-    if candidate != ALLOWED_ROOT and ALLOWED_ROOT not in candidate.parents:
-        raise ValueError("File access outside the allowed directory is forbidden")
-
-    return candidate
-
-
-class SafeCalculator(ast.NodeVisitor):
-    OPERATORS = {
-        ast.Add: operator.add,
-        ast.Sub: operator.sub,
-        ast.Mult: operator.mul,
-        ast.Div: operator.truediv,
-        ast.Pow: operator.pow,
-        ast.Mod: operator.mod,
-        ast.USub: operator.neg,
-        ast.UAdd: operator.pos,
-    }
-
-    def visit_Expression(self, node: ast.Expression) -> float:
-        return self.visit(node.body)
-
-    def visit_Constant(self, node: ast.Constant) -> float:
-        if not isinstance(node.value, (int, float)):
-            raise ValueError("Only numeric values are supported")
-
-        return node.value
-
-    def visit_BinOp(self, node: ast.BinOp) -> float:
-        operation = self.OPERATORS.get(type(node.op))
-
-        if operation is None:
-            raise ValueError("Unsupported operator")
-
-        left = self.visit(node.left)
-        right = self.visit(node.right)
-
-        if isinstance(node.op, ast.Pow) and abs(right) > 10:
-            raise ValueError("Exponent is too large")
-
-        return operation(left, right)
-
-    def visit_UnaryOp(self, node: ast.UnaryOp) -> float:
-        operation = self.OPERATORS.get(type(node.op))
-
-        if operation is None:
-            raise ValueError("Unsupported unary operator")
-
-        return operation(self.visit(node.operand))
-
-    def generic_visit(self, node: ast.AST) -> Any:
-        raise ValueError("Invalid mathematical expression")
+def _compact(value: Any) -> Any:
+    """Drops empty fields so results use fewer LLM tokens."""
+    if isinstance(value, dict):
+        return {k: _compact(v) for k, v in value.items() if v is not None and v != []}
+    if isinstance(value, list):
+        return [_compact(v) for v in value]
+    return value
 
 
-@mcp.tool()
-def calculate(expression: str) -> dict[str, Any]:
+def _run(tool: str, query: Callable[[], Any], read_only: bool = True) -> str:
+    """Runs a tool and returns compact JSON (no indentation) to keep LLM token usage low."""
+    if tool not in ALLOWED:
+        payload = {"success": False, "error": f"Role '{ROLE}' is not permitted to use {tool}."}
+    else:
+        try:
+            result = query(read_only)
+            count = len(result) if isinstance(result, list) else None
+            payload = {"success": True, "count": count, "as_of": date.today().isoformat(), "results": _compact(result)}
+        except Exception as exc:
+            logger.warning("tool_failed tool=%s error=%s", tool, exc)
+            payload = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+    return json.dumps(payload, separators=(",", ":"), default=str)
+
+
+def _with_db(fn: Callable, read_only: bool = True):
+    def call(ro: bool = read_only):
+        with connect(read_only=ro) as connection:
+            return fn(connection, date.today())
+    return call
+
+
+# ─── Asset register ────────────────────────────────────────────────────────────
+
+def list_assets(
+    category: str | None = None,
+    lifecycle: str | None = None,
+    compliance_status: str | None = None,
+    department: str | None = None,
+    criticality: str | None = None,
+) -> str:
     """
-    Safely evaluate a mathematical expression.
-
-    Example: calculate("25 * 4 + 10")
+    List IT assets with their owner and computed lifecycle status.
+    Filters (all optional, case-insensitive):
+    category (Laptop, Server, Network Device, Printer, OS License, SaaS Subscription, Security Tool),
+    lifecycle (Active, Near Expiry, Expired, Retired), compliance_status (Compliant, Non-Compliant, Pending Review),
+    department of the owner, criticality (High, Medium, Low).
     """
-    logger.info(
-        "tool_call",
-        extra={
-            "tool_name": "calculate",
-            "arguments": {"expression": expression},
-        },
-    )
-
-    try:
-        tree = ast.parse(expression, mode="eval")
-        result = SafeCalculator().visit(tree)
-
-        return {
-            "success": True,
-            "expression": expression,
-            "result": result,
-        }
-    except Exception as exc:
-        logger.exception("calculator_failed")
-
-        return {
-            "success": False,
-            "error": str(exc),
-        }
+    return _run("list_assets", _with_db(lambda c, t: repository.list_assets(
+        c, t, category, lifecycle, compliance_status, department, criticality)))
 
 
-@mcp.tool()
-def query_database(
-    sql: str,
-    parameters: list[Any] | None = None,
-) -> dict[str, Any]:
+def get_asset(asset_id: str) -> str:
+    """Full record of one asset (e.g. AST-012), including owner and open compliance findings."""
+    return _run("get_asset", _with_db(lambda c, t: repository.get_asset(c, t, asset_id) or
+                                     {"error": f"No asset {asset_id}"}))
+
+
+def expiring_assets(within_days: int = 90, include_expired: bool = True) -> str:
+    """Active assets whose warranty or license ends within `within_days` days (and already expired ones), soonest first."""
+    return _run("expiring_assets", _with_db(lambda c, t: repository.expiring_assets(c, t, within_days, include_expired)))
+
+
+# ─── ISO 27001 compliance ──────────────────────────────────────────────────────
+
+def compliance_issues(
+    status: str | None = None, severity: str | None = None, control_id: str | None = None, open_only: bool = False,
+) -> str:
     """
-    Execute a read-only SQL query against the configured SQLite database.
-
-    Only SELECT and WITH queries are allowed.
+    Compliance findings mapped to ISO/IEC 27001:2022 Annex A controls, with deadline state
+    (Overdue, Due soon, On track, Closed on time, Closed late).
+    Filters: status (Open, In Progress, Closed), severity (High, Medium, Low), control_id (e.g. A.8.8), open_only.
     """
-    logger.info(
-        "tool_call",
-        extra={
-            "tool_name": "query_database",
-            "arguments": {"sql": sql, "parameters": parameters},
-        },
-    )
-
-    normalized_sql = sql.strip().lower()
-
-    if not (
-        normalized_sql.startswith("select")
-        or normalized_sql.startswith("with")
-    ):
-        return {
-            "success": False,
-            "error": "Only SELECT and WITH queries are allowed",
-        }
-
-    try:
-        with sqlite3.connect(DATABASE_PATH) as connection:
-            connection.row_factory = sqlite3.Row
-
-            cursor = connection.execute(
-                sql,
-                parameters or [],
-            )
-
-            rows = [dict(row) for row in cursor.fetchall()]
-
-        return {
-            "success": True,
-            "row_count": len(rows),
-            "rows": rows,
-        }
-    except Exception as exc:
-        logger.exception("database_query_failed")
-
-        return {
-            "success": False,
-            "error": str(exc),
-        }
+    return _run("compliance_issues", _with_db(lambda c, t: repository.compliance_issues(c, t, status, severity, control_id, open_only)))
 
 
-@retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=1, max=5),
-    reraise=True,
-)
-def _search_duckduckgo(query: str) -> list[dict[str, str]]:
-    response = httpx.get(
-        "https://api.duckduckgo.com/",
-        params={
-            "q": query,
-            "format": "json",
-            "no_html": 1,
-            "skip_disambig": 1,
-        },
-        timeout=10,
-    )
-
-    response.raise_for_status()
-    payload = response.json()
-
-    results: list[dict[str, str]] = []
-
-    if payload.get("AbstractText"):
-        results.append(
-            {
-                "title": payload.get("Heading", query),
-                "url": payload.get("AbstractURL", ""),
-                "snippet": payload["AbstractText"],
-            }
-        )
-
-    for topic in payload.get("RelatedTopics", []):
-        if "Text" in topic:
-            results.append(
-                {
-                    "title": topic["Text"],
-                    "url": topic.get("FirstURL", ""),
-                    "snippet": topic["Text"],
-                }
-            )
-
-        if len(results) >= 5:
-            break
-
-    return results
+def overdue_remediations() -> str:
+    """Open findings past their remediation deadline (High 14, Medium 30, Low 90 days) and those due within 7 days."""
+    return _run("overdue_remediations", _with_db(repository.overdue_remediations))
 
 
-@mcp.tool()
-def web_search(query: str) -> dict[str, Any]:
+def control_coverage(control_id: str | None = None) -> str:
+    """Per ISO 27001 Annex A control: number of open, overdue and closed findings. Optionally one control_id."""
+    return _run("control_coverage", _with_db(lambda c, t: repository.control_coverage(c, t, control_id)))
+
+
+# ─── Delivery (Jira) ───────────────────────────────────────────────────────────
+
+def delivery_kpis(project: str | None = None, period_days: int = 14) -> str:
     """
-    Search the public web using DuckDuckGo.
-
-    Returns a fallback response when the search service is unavailable.
+    Delivery KPIs per Jira project (CLOUD, PAY, ERP) over the last `period_days`: on-time delivery %,
+    SLA met % (resolution time vs priority target), average cycle time, open backlog, overdue open
+    tickets, open critical bugs, each with a RAG rating against the targets.
     """
-    logger.info(
-        "tool_call",
-        extra={
-            "tool_name": "web_search",
-            "arguments": {"query": query},
-        },
-    )
-
-    try:
-        results = _search_duckduckgo(query)
-
-        if not results:
-            return {
-                "success": False,
-                "query": query,
-                "results": [],
-                "error": (
-                    "No reliable web results were returned. "
-                    "The requested current information is unavailable."
-                ),
-            }
-
-        return {
-            "success": True,
-            "query": query,
-            "results": results,
-        }
-    except Exception as exc:
-        logger.exception("web_search_failed")
-
-        return {
-            "success": False,
-            "query": query,
-            "results": [],
-            "fallback": (
-                "No reliable web results were returned. "
-                "Do not answer latest/current questions from memory."
-            ),
-            "error": str(exc),
-        }
+    return _run("delivery_kpis", _with_db(lambda c, t: repository.delivery_kpis(c, t, project, period_days)))
 
 
-@mcp.tool()
-def lookup_file(filename: str) -> dict[str, Any]:
+def sla_breaches(project: str | None = None, open_only: bool = False) -> str:
+    """Tickets that exceeded the resolution target for their priority (Highest 3, High 7, Medium 14, Low 30 days)."""
+    return _run("sla_breaches", _with_db(lambda c, t: repository.sla_breaches(c, t, project, open_only)))
+
+
+# ─── Actions and ad-hoc analysis ───────────────────────────────────────────────
+
+def draft_remediation_ticket(
+    summary: str, description: str, priority: str = "Medium",
+    asset_id: str | None = None, control_id: str | None = None,
+) -> str:
     """
-    Read a text or JSON file from the configured data directory.
+    Draft a remediation ticket (priority: Highest, High, Medium, Low). The draft is stored for
+    human approval and is NOT sent to Jira. Always tell the user it still needs approval.
     """
-    logger.info(
-        "tool_call",
-        extra={
-            "tool_name": "lookup_file",
-            "arguments": {"filename": filename},
-        },
-    )
+    return _run("draft_remediation_ticket", _with_db(
+        lambda c, t: repository.draft_remediation_ticket(c, ROLE, summary, description, priority, asset_id, control_id),
+        read_only=False,
+    ), read_only=False)
 
-    try:
-        file_path = _safe_path(filename)
 
-        if not file_path.exists():
-            return {
-                "success": False,
-                "error": "File does not exist",
-            }
+def remediation_drafts(status: str | None = "pending_approval") -> str:
+    """Remediation ticket drafts created by the assistant. status: pending_approval (default), approved, rejected, or null for all."""
+    return _run("remediation_drafts", _with_db(lambda c, t: repository.remediation_drafts(c, t, status)))
 
-        if not file_path.is_file():
-            return {
-                "success": False,
-                "error": "Path is not a file",
-            }
 
-        if file_path.stat().st_size > 1_000_000:
-            return {
-                "success": False,
-                "error": "File is larger than the 1 MB limit",
-            }
+def query_database(sql: str) -> str:
+    """
+    Run one read-only SQL query (SQLite) for audit questions the other tools do not cover.
+    Writes are rejected by the database. At most 200 rows are returned. Schema and allowed values:
+    owners(owner_id, name, email, department, job_role)
+    assets(asset_id, name, asset_type 'Hardware'|'Software', category, vendor, owner_id, location,
+           criticality 'High'|'Medium'|'Low', purchase_date, expiry_date, retired 0|1,
+           compliance_status 'Compliant'|'Non-Compliant'|'Pending Review')
+    controls(control_id e.g. 'A.8.8', title, theme)
+    compliance_issues(issue_id, asset_id, control_id, title, severity 'High'|'Medium'|'Low',
+           status 'Open'|'In Progress'|'Closed', owner_id, opened_date, due_date, closed_date)
+    tickets(ticket_key, project 'CLOUD'|'PAY'|'ERP', summary, issue_type, priority 'Highest'|'High'|'Medium'|'Low'|NULL,
+           status, created, resolved, due_date, assignee)
+    remediation_drafts(draft_id, created_at, requested_by_role, asset_id, control_id, summary, description,
+           priority, status 'pending_approval'|'approved'|'rejected')
+    audit_log(id, timestamp, session_id, role, tool, arguments, success, result_count, message_sha256)
+    Dates are ISO strings (YYYY-MM-DD, tickets use YYYY-MM-DDTHH:MM:SS).
+    """
+    return _run("query_database", _with_db(lambda c, t: repository.run_read_only_query(c, sql)))
 
-        content = file_path.read_text(encoding="utf-8")
 
-        if file_path.suffix.lower() == ".json":
-            content = json.dumps(
-                json.loads(content),
-                indent=2,
-            )
+ALL_TOOLS = [list_assets, get_asset, expiring_assets, compliance_issues, overdue_remediations,
+             control_coverage, delivery_kpis, sla_breaches, draft_remediation_ticket, remediation_drafts, query_database]
 
-        return {
-            "success": True,
-            "filename": filename,
-            "content": content,
-        }
-    except Exception as exc:
-        logger.exception("file_lookup_failed")
-
-        return {
-            "success": False,
-            "error": str(exc),
-        }
+for _tool in ALL_TOOLS:
+    if _tool.__name__ in ALLOWED:
+        mcp.tool()(_tool)
 
 
 if __name__ == "__main__":
-    logger.info("starting_mcp_server")
+    logger.info("starting_mcp_server role=%s tools=%s", ROLE, sorted(ALLOWED))
     mcp.run(transport="stdio")

@@ -1,1 +1,0 @@
-The MCP Tool Agent supports calculator, database, web search, and file lookup tools.
