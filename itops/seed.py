@@ -9,6 +9,8 @@ import sqlite3
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 from itops.db import connect, create_schema, database_path
 from itops.policy import REMEDIATION_SLA_DAYS, TICKET_SLA_DAYS
 
@@ -176,4 +178,5 @@ def main(path: Path | None = None) -> Path:
 
 
 if __name__ == "__main__":
+    load_dotenv()
     main()

@@ -5,10 +5,13 @@ import json
 
 import httpx
 import pytest
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from app.agent import ComplianceAssistant, extract_tool_trace
+from app.audit import recent_entries
 from itops import jira
+from itops.db import connect
 from itops.policy import ROLE_TOOLS, allowed_tools
 
 # ─── Policy ────────────────────────────────────────────────────────────────────
@@ -55,6 +58,21 @@ def test_server_tool_returns_data(monkeypatch, db_path):
     assert result["success"] and result["count"] == 1 and "as_of" in result
 
 
+@pytest.mark.parametrize("role, sees_findings", [("viewer", False), ("it_ops", True)])
+def test_get_asset_hides_findings_from_roles_without_access_to_them(monkeypatch, db_path, role, sees_findings):
+    with connect(db_path) as connection:
+        asset_id = connection.execute("SELECT asset_id FROM compliance_issues WHERE status != 'Closed'").fetchone()[0]
+    result = json.loads(load_server(monkeypatch, role).get_asset(asset_id))["results"]
+    assert result["asset_id"] == asset_id and ("open_findings" in result) == sees_findings
+
+
+def test_long_results_are_cut_but_the_count_is_right(monkeypatch, db_path):
+    server = load_server(monkeypatch, "viewer")
+    monkeypatch.setattr(server, "MAX_ROWS", 10)
+    result = json.loads(server.list_assets())
+    assert result["count"] == 60 and len(result["results"]) == 10 and "first 10 of 60" in result["note"]
+
+
 def test_real_mcp_subprocess_exposes_viewer_tools(db_path):
     """Starts the actual stdio server process the agent uses."""
     tools = asyncio.run(ComplianceAssistant()._client_for("viewer").get_tools())
@@ -80,6 +98,25 @@ def test_extract_tool_trace_only_covers_latest_question():
     assert trace[0]["success"] and not trace[1]["success"] and trace[1]["error"] == "not permitted"
 
 
+class ScriptedLLM(GenericFakeChatModel):
+    """Asks for one tool call, then fails like a rate-limited provider."""
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+
+def test_tool_calls_are_audited_even_if_the_llm_fails_afterwards(db_path):
+    def replies():
+        yield AIMessage("", tool_calls=[{"name": "expiring_assets", "args": {"within_days": 30}, "id": "a"}])
+        raise RuntimeError("rate limit")
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(ComplianceAssistant(model=ScriptedLLM(messages=replies())).run("What expires?", "viewer", "s1"))
+    entries = recent_entries()
+    assert [(e["tool"], e["role"], e["success"]) for e in entries] == [("expiring_assets", "viewer", 1)]
+    assert entries[0]["result_count"] > 0
+
+
 # ─── Jira Cloud connector (recorded responses, no network) ─────────────────────
 
 PAGE_1 = {"issues": [{"key": "CLOUD-1", "fields": {
@@ -87,7 +124,7 @@ PAGE_1 = {"issues": [{"key": "CLOUD-1", "fields": {
     "status": {"name": "Done"}, "created": "2026-06-01T09:00:00.000+0200",
     "resolutiondate": "2026-06-03T10:00:00.000+0200", "duedate": "2026-06-05",
     "assignee": {"displayName": "Anna Becker"}, "project": {"key": "CLOUD"}}}],
-    "nextPageToken": "abc", "isLast": False}
+    "nextPageToken": "abc"}   # isLast is optional
 PAGE_2 = {"issues": [{"key": "CLOUD-2", "fields": {
     "summary": "No priority set", "issuetype": {"name": "Task"}, "priority": None,
     "status": {"name": "To Do"}, "created": "2026-06-10T09:00:00.000+0200",
@@ -113,6 +150,12 @@ def test_jira_search_follows_next_page_token():
     issues = client.search('project in ("CLOUD")')
     assert [i["key"] for i in issues] == ["CLOUD-1", "CLOUD-2"]
     assert len(calls) == 2
+
+
+def test_jira_sync_asks_for_old_open_tickets_too(empty_db):
+    client, calls = mock_jira()
+    jira.sync(empty_db, client, ["cloud"], days=30)
+    assert "(updated >= -30d OR resolution IS EMPTY)" in calls[0].url.params["jql"]
 
 
 def test_jira_issue_without_priority_does_not_crash():

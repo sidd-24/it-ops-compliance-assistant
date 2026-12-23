@@ -154,6 +154,14 @@ def test_read_only_query_rejects_multiple_statements(db_path):
             r.run_read_only_query(connection, "SELECT 1; SELECT 2")
 
 
+def test_endless_query_is_stopped(db_path, monkeypatch):
+    monkeypatch.setattr(r, "QUERY_TIMEOUT_SECONDS", 0.1)
+    with connect(db_path, read_only=True) as connection:
+        with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+            r.run_read_only_query(
+                connection, "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT COUNT(*) FROM n")
+
+
 def test_seed_is_deterministic_and_relative_to_today(db_path):
     with connect(db_path, read_only=True) as connection:
         assert len(r.list_assets(connection, TODAY)) == 60

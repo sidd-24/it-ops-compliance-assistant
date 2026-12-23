@@ -8,7 +8,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from app.agent import ComplianceAssistant
-from app.audit import recent_entries, record_tool_calls
+from app.audit import recent_entries
 from app.logging_config import configure_logging
 from itops import seed
 from itops.db import database_path
@@ -94,7 +94,6 @@ async def chat(request: ChatRequest, role: Role = Depends(current_role)) -> Chat
         logger.exception("agent_request_failed")
         raise HTTPException(status_code=500, detail="The assistant failed to answer. See server logs.")
 
-    record_tool_calls(request.session_id, role, request.message, result["tools_used"])
     return ChatResponse(answer=result["answer"], role=role, session_id=request.session_id, tools_used=result["tools_used"])
 
 

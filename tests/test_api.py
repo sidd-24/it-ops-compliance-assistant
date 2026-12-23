@@ -5,7 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app.api as api
-from app.audit import recent_entries
+from app.audit import recent_entries, record_tool_calls
 
 
 class StubAssistant:
@@ -60,9 +60,11 @@ def test_unknown_role_rejected(client):
     assert client.post("/chat", json={"message": "hi"}, headers={"X-Role": "admin"}).status_code == 422
 
 
-def test_tool_calls_are_audited_without_the_question_text(client):
-    client.post("/chat", json={"message": "Secret question about Anna", "session_id": "s2"},
-                headers={"X-Role": "compliance_officer"})
+TOOL_CALL = {"tool": "expiring_assets", "arguments": {}, "success": True, "result_count": 2}
+
+
+def test_audit_entries_do_not_contain_the_question_text(db_path):
+    record_tool_calls("s2", "compliance_officer", "Secret question about Anna", [TOOL_CALL])
     entry = recent_entries(1)[0]
     assert entry["session_id"] == "s2" and entry["role"] == "compliance_officer"
     assert entry["tool"] == "expiring_assets" and entry["result_count"] == 2
@@ -70,7 +72,7 @@ def test_tool_calls_are_audited_without_the_question_text(client):
 
 
 def test_audit_log_only_for_auditor(client):
-    client.post("/chat", json={"message": "q"}, headers={"X-Role": "viewer"})
+    record_tool_calls("s1", "viewer", "q", [TOOL_CALL])
     assert client.get("/audit", headers={"X-Role": "it_ops"}).status_code == 403
     entries = client.get("/audit", headers={"X-Role": "auditor"}).json()
     assert entries and entries[0]["tool"] == "expiring_assets"

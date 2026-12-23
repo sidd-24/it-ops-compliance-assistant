@@ -11,6 +11,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langgraph.checkpoint.memory import InMemorySaver
 
+from app.audit import record_tool_calls
 from itops.db import database_path
 from itops.policy import ROLE_DESCRIPTIONS, allowed_tools
 
@@ -87,7 +88,10 @@ def default_model():
 
 
 class ComplianceAssistant:
-    """One tool server and one agent per role; conversation memory per (role, session)."""
+    """
+    One agent per role, with conversation memory per (role, session). The MCP
+    adapter starts a new tool server for every tool call, always for that one role.
+    """
 
     def __init__(self, model=None, checkpointer=None):
         self._model = model
@@ -122,11 +126,12 @@ class ComplianceAssistant:
 
     async def run(self, message: str, role: str, session_id: str) -> dict[str, Any]:
         agent = await self.agent_for(role)
-        result = await agent.ainvoke(
-            {"messages": [{"role": "user", "content": message}]},
-            config={"configurable": {"thread_id": f"{role}:{session_id}"}, "recursion_limit": 16},
-        )
-        messages = result.get("messages", [])
-        if not messages:
-            raise RuntimeError("Agent returned no response")
-        return {"answer": _message_text(messages[-1].content), "tools_used": extract_tool_trace(messages)}
+        config = {"configurable": {"thread_id": f"{role}:{session_id}"}, "recursion_limit": 16}
+        try:
+            await agent.ainvoke({"messages": [{"role": "user", "content": message}]}, config=config)
+        finally:
+            # Also when the LLM fails halfway, e.g. on a rate limit: the tools before that did run
+            messages = (await agent.aget_state(config)).values.get("messages", [])
+            tools_used = extract_tool_trace(messages)
+            record_tool_calls(session_id, role, message, tools_used)
+        return {"answer": _message_text(messages[-1].content), "tools_used": tools_used}

@@ -12,13 +12,6 @@ class JsonFormatter(logging.Formatter):
             "logger": record.name,
             "message": record.getMessage(),
         }
-
-        if hasattr(record, "tool_name"):
-            payload["tool_name"] = record.tool_name
-
-        if hasattr(record, "arguments"):
-            payload["arguments"] = record.arguments
-
         return json.dumps(payload, default=str)
 
 

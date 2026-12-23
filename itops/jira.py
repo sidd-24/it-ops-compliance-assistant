@@ -16,6 +16,7 @@ import os
 import sqlite3
 
 import httpx
+from dotenv import load_dotenv
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from itops.db import connect
@@ -59,7 +60,7 @@ class JiraCloudClient:
             page = self._get(params)
             issues.extend(page.get("issues", []))
             token = page.get("nextPageToken")
-            if page.get("isLast", True) or not token:
+            if page.get("isLast") or not token:
                 return issues
 
 
@@ -87,7 +88,8 @@ def to_ticket_row(issue: dict) -> tuple:
 
 def sync(connection: sqlite3.Connection, client: JiraCloudClient, projects: list[str], days: int = 90) -> int:
     keys = ", ".join(f'"{p.upper()}"' for p in projects)
-    issues = client.search(f"project in ({keys}) AND updated >= -{days}d ORDER BY created ASC")
+    # Open tickets count whatever their age: old untouched ones are the overdue backlog
+    issues = client.search(f"project in ({keys}) AND (updated >= -{days}d OR resolution IS EMPTY) ORDER BY created ASC")
     rows = [to_ticket_row(i) for i in issues]
     connection.executemany("DELETE FROM tickets WHERE project = ?", [(p.upper(),) for p in projects])
     connection.executemany("INSERT OR REPLACE INTO tickets VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
@@ -98,8 +100,9 @@ def sync(connection: sqlite3.Connection, client: JiraCloudClient, projects: list
 def main() -> None:
     parser = argparse.ArgumentParser(description="Load Jira Cloud tickets into the assistant's database")
     parser.add_argument("--projects", nargs="+", required=True, help="Jira project keys, e.g. CLOUD PAY")
-    parser.add_argument("--days", type=int, default=90, help="Only tickets updated in the last N days")
+    parser.add_argument("--days", type=int, default=90, help="Resolved tickets updated in the last N days (open tickets are always loaded)")
     args = parser.parse_args()
+    load_dotenv()
     with connect() as connection:
         count = sync(connection, JiraCloudClient.from_env(), args.projects, args.days)
     print(f"Loaded {count} tickets from Jira for {', '.join(args.projects)}")

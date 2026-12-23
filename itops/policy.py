@@ -16,6 +16,12 @@ NEAR_EXPIRY_DAYS = 90
 TICKET_SLA_DAYS = {"Highest": 3, "High": 7, "Medium": 14, "Low": 30}
 DEFAULT_TICKET_PRIORITY = "Medium"   # used when a Jira ticket has no priority
 
+# Most rows a tool hands to the LLM; the real count is always reported
+MAX_ROWS = 200
+
+# An ad-hoc SQL query is stopped after this many seconds
+QUERY_TIMEOUT_SECONDS = 5
+
 KPI_TARGETS = {"on_time_delivery_pct": 85, "sla_met_pct": 90}
 
 # ─── Role-based access: the assistant only receives the tools its role allows ──

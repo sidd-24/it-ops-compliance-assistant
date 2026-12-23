@@ -22,19 +22,19 @@ flowchart LR
     MCP --> Rules[itops domain rules<br/>lifecycle · SLA · KPIs]
     Rules --> DB[(SQLite: assets, owners,<br/>ISO 27001 controls & findings,<br/>tickets, drafts, audit log)]
     Jira[Jira Cloud] -.optional sync.-> DB
-    API --> Audit[(audit_log)]
+    Agent --> Audit[(audit_log)]
 ```
 
 1. The API takes the user's role (from the `X-Role` header in this demo; from SSO in production).
-2. The agent starts **one MCP server process per role**. The server registers only that role's tools and checks the role again inside every tool. A tool outside the role is neither visible to the LLM nor callable.
+2. **Every MCP server process works for one role only.** The agent starts one for each tool call, which takes about a second. The server registers only that role's tools and checks the role again inside every tool. A tool outside the role is neither visible to the LLM nor callable.
 3. Business rules (what counts as expired, overdue or within SLA) live in plain Python in [`itops/`](itops) and are unit-tested. The LLM only chooses tools and writes the answer.
-4. Every tool call (role, tool, arguments, success, row count) goes to the `audit_log` table. The user's question is stored only as a SHA-256 hash.
+4. Every tool call (role, tool, arguments, success, row count) goes to the `audit_log` table, even if the LLM fails before it can answer. The user's question is stored only as a SHA-256 hash.
 
 ## Roles and tools
 
 | Tool | Viewer | IT Ops | Compliance Officer | Auditor |
 |---|:-:|:-:|:-:|:-:|
-| `list_assets`, `get_asset`, `expiring_assets` | ✅ | ✅ | ✅ | ✅ |
+| `list_assets`, `get_asset` (findings hidden from viewers), `expiring_assets` | ✅ | ✅ | ✅ | ✅ |
 | `compliance_issues`, `overdue_remediations` | | ✅ | ✅ | ✅ |
 | `control_coverage` (ISO 27001 Annex A) | | | ✅ | ✅ |
 | `delivery_kpis`, `sla_breaches` (Jira) | | ✅ | | ✅ |
@@ -86,10 +86,12 @@ This repo combines and fixes three earlier projects of mine:
 │   ├── api.py           # FastAPI: /chat, /roles, /audit, /health
 │   └── audit.py         # Audit log writer
 ├── streamlit_app.py     # Chat UI with role selector and tool trace
-└── tests/               # 43 tests, no API key or network needed
+└── tests/               # 49 tests, no API key or network needed
 ```
 
 ## Running it
+
+Use Python 3.11 (the version CI tests).
 
 ```bash
 python -m venv .venv
@@ -117,7 +119,7 @@ Set `JIRA_BASE_URL`, `JIRA_EMAIL` and `JIRA_API_TOKEN` in `.env`, then:
 python -m itops.jira --projects CLOUD PAY --days 90
 ```
 
-This replaces the demo tickets of those projects with real ones. The KPI tools then report on your Jira data.
+This replaces the demo tickets of those projects with real ones. Open tickets are loaded whatever their age. The KPI tools then report on your Jira data.
 
 ## Tests
 
@@ -130,6 +132,7 @@ The tests cover the following, with a stub in place of the LLM:
 - That writes are rejected on the read-only connection, including the `WITH … DELETE` bypass.
 - That each role's server registers and enforces exactly its tools, including a real MCP subprocess.
 - The Jira connector against recorded responses.
+- The audit log: tool calls are recorded even if the LLM fails halfway.
 - The API: role handling, audit entries without question text, and error mapping without leaking internals.
 
 ## Limitations

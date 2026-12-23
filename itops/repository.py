@@ -5,17 +5,18 @@ connection and "today", returns plain dicts, and contains the business rules
 every rule here is unit-tested.
 """
 import sqlite3
+import time
 from datetime import date, datetime, timedelta
 
 from itops.policy import (
     DEFAULT_TICKET_PRIORITY,
     DUE_SOON_DAYS,
     KPI_TARGETS,
+    MAX_ROWS,
     NEAR_EXPIRY_DAYS,
+    QUERY_TIMEOUT_SECONDS,
     TICKET_SLA_DAYS,
 )
-
-MAX_ROWS = 200
 
 
 def _rows(cursor: sqlite3.Cursor) -> list[dict]:
@@ -70,7 +71,7 @@ def list_assets(
     assets = [_with_status(a, today) for a in _rows(connection.execute(ASSET_SELECT + where + " ORDER BY a.asset_id", params))]
     if lifecycle:
         assets = [a for a in assets if a["lifecycle_status"].lower() == lifecycle.lower()]
-    return assets[:MAX_ROWS]
+    return assets
 
 
 def get_asset(connection: sqlite3.Connection, today: date, asset_id: str) -> dict | None:
@@ -94,7 +95,7 @@ def expiring_assets(connection: sqlite3.Connection, today: date, within_days: in
     ))]
     if not include_expired:
         assets = [a for a in assets if a["days_to_expiry"] >= 0]
-    return assets[:MAX_ROWS]
+    return assets
 
 
 # ─── Compliance findings ───────────────────────────────────────────────────────
@@ -144,7 +145,7 @@ def compliance_issues(
         clauses.append("i.status != 'Closed'")
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     issues = _rows(connection.execute(ISSUE_SELECT + where + " ORDER BY i.due_date", params))
-    return [_deadline_state(i, today) for i in issues][:MAX_ROWS]
+    return [_deadline_state(i, today) for i in issues]
 
 
 def overdue_remediations(connection: sqlite3.Connection, today: date) -> dict:
@@ -253,7 +254,7 @@ def sla_breaches(connection: sqlite3.Connection, today: date, project: str | Non
                 "target_days": target, "days_taken": round(age_days, 1),
                 "days_over": round(age_days - target, 1), "still_open": t["resolved"] is None,
             })
-    return sorted(breaches, key=lambda b: -b["days_over"])[:MAX_ROWS]
+    return sorted(breaches, key=lambda b: -b["days_over"])
 
 
 # ─── Drafts and ad-hoc queries ─────────────────────────────────────────────────
@@ -277,7 +278,7 @@ def draft_remediation_ticket(
 
 def remediation_drafts(connection: sqlite3.Connection, today: date, status: str | None = "pending_approval") -> list[dict]:
     query = "SELECT * FROM remediation_drafts" + (" WHERE status = ?" if status else "") + " ORDER BY draft_id DESC"
-    return _rows(connection.execute(query, [status] if status else []))[:MAX_ROWS]
+    return _rows(connection.execute(query, [status] if status else []))
 
 
 def run_read_only_query(connection: sqlite3.Connection, sql: str, parameters: list | None = None) -> list[dict]:
@@ -288,5 +289,7 @@ def run_read_only_query(connection: sqlite3.Connection, sql: str, parameters: li
     """
     if ";" in sql.strip().rstrip(";"):
         raise ValueError("Only a single SQL statement is allowed")
+    deadline = time.monotonic() + QUERY_TIMEOUT_SECONDS
+    connection.set_progress_handler(lambda: time.monotonic() > deadline, 10_000)
     cursor = connection.execute(sql, parameters or [])
     return [dict(row) for row in cursor.fetchmany(MAX_ROWS)]
