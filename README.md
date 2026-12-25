@@ -11,6 +11,8 @@ An AI assistant for IT managers, compliance officers and auditors. Ask in plain 
 
 The point of the design is **AI with governance built in**. The LLM never touches the data directly. It can only call specific, typed tools on an MCP server. **Each role only gets the tools it is allowed to use**, and **every tool call is written to an audit log**. Write actions only create **drafts that a human must approve**.
 
+![The chat page for the role Compliance Officer, with the eight tools this role may use](docs/roles.png)
+
 ## How it works
 
 ```mermaid
